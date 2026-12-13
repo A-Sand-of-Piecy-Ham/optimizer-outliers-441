@@ -217,7 +217,7 @@ On the author's writing: AdamW − Muon in P = **+0.60, p = 0.0004**, the same a
 
 ## 6. Acknowledgments / Attribution
 
-**Link to code.** `[TBD: repo link]`
+**Link to code.** https://github.com/A-Sand-of-Piecy-Ham/optimizer-outliers-441 (code, every result file, figures, and this report; checkpoints and the author's writing are not included). `[TBD: make public or add the graders before submitting.]`
 
 **Link to data.**
 

@@ -12,9 +12,9 @@ Solo project. **Change of topic:** the proposal was ambient audio classification
 
 ## 1. Problem Description
 
-**Motivation.** Running a language model on a phone or laptop usually means storing its activations in 4 bits (int4). Models trained with the standard optimizer, Adam, develop a few *outlier channels* whose values are about ten times larger than the rest, and these make int4 rounding lossy. This project asks which training choice creates those channels, and how much quantization error is saved by training without them.
+**Motivation.** Running a language model on a phone or laptop usually means storing its activations in 4 bits (int4). Models trained with the standard optimizer, Adam, develop a few *outlier channels* whose values are about ten times larger than the rest,[^adam] and these make int4 rounding lossy.[^outliers] This project asks which training choice creates those channels, and how much quantization error is saved by training without them.
 
-**Use case.** The user is an engineer pretraining a small language model that will be deployed quantized on-device. The decision is made once, at the start of training: which optimizer and settings to use. The benefit is a model that tolerates int4 activations without the rotation tricks applied after training (QuaRot), or a measure of how much those tricks will recover if the standard optimizer is kept.
+**Use case.** The user is an engineer pretraining a small language model that will be deployed quantized on-device. The decision is made once, at the start of training: which optimizer and settings to use. The benefit is a model that tolerates int4 activations without the rotation tricks applied after training (QuaRot),[^quarot] or a measure of how much those tricks will recover if the standard optimizer is kept.
 
 **Formalize the ML problem.** Each model reads raw text as bytes and predicts the next byte (a 256-way classification at every position). The quantity studied is a property of each trained model: how far its next-byte distribution moves when the activations entering its linear layers are rounded to int4. That shift is measured as KL divergence on held-out text. The design decisions varied are the optimizer, the normalization gain and the weight-decay timescale.
 
@@ -24,11 +24,11 @@ Solo project. **Change of topic:** the proposal was ambient audio classification
 
 **Approach design.** All arms train the same model: a 6-block GPT with width 256, 8 heads, a byte vocabulary, context 256, pre-norm RMSNorm and a GELU MLP (about 5M parameters). Each arm trains for 15,000 steps at batch 64 × 256 bytes. The same seed gives the same initialization in every arm, so arms differ only in what they vary. Embeddings, gains and the output head use AdamW in every arm; the arms change only the optimizer of the block matrices.
 
-- **Baseline: AdamW** (lr 1e-3, weight decay 0.1). It is the standard optimizer for transformers and the one known to produce outlier channels, so it sets the problem's size. Hyperparameters tested: the norm gain (one per channel, or a single scalar) and, in arm D2, the decay timescale. 4 seeds per gain setting.
-- **Proposed: Muon** (lr 0.02, weight decay 0.1). It replaces each matrix update by its orthogonalized direction, which does not depend on the coordinate basis. A recent large-scale study (Outlier-Safe Pre-training) used it to remove outliers, which makes it the natural candidate. Same gain settings, 4 seeds each.
-- **Control D1: Muon with AdamW's decay timescale** (wd 0.005). In PyTorch, Muon at default settings decays weights 20 times faster than AdamW: the timescale τ = 1/(lr·wd) is 500 steps against 10,000. D1 matches τ, so that decay cannot explain a difference. 2 seeds.
+- **Baseline: AdamW** (lr 1e-3, weight decay 0.1). It is the standard optimizer for transformers and the one known to produce outlier channels,[^adam] so it sets the problem's size. Hyperparameters tested: the norm gain (one per channel, or a single scalar) and, in arm D2, the decay timescale. 4 seeds per gain setting.
+- **Proposed: Muon** (lr 0.02, weight decay 0.1). It replaces each matrix update by its orthogonalized direction, which does not depend on the coordinate basis.[^muon] A recent large-scale study (Outlier-Safe Pre-training) used it to remove outliers,[^osp] which makes it the natural candidate. Same gain settings, 4 seeds each.
+- **Control D1: Muon with AdamW's decay timescale** (wd 0.005). In PyTorch, Muon at default settings decays weights 20 times faster than AdamW: the timescale τ = 1/(lr·wd)[^tau] is 500 steps against 10,000. D1 matches τ, so that decay cannot explain a difference. 2 seeds.
 - **Control D2: AdamW with Muon's decay timescale** (wd 2.0). The reverse test. 1 seed.
-- **Control F: OrthoAdam.** AdamW run in a fixed random rotated basis per matrix, at AdamW's learning rate, decay and momentum. It keeps everything about AdamW except the basis in which Adam's per-coordinate normalizer acts. 2 seeds.
+- **Control F: OrthoAdam.**[^orthoadam] AdamW run in a fixed random rotated basis per matrix, at AdamW's learning rate, decay and momentum. It keeps everything about AdamW except the basis in which Adam's per-coordinate normalizer acts. 2 seeds.
 - **Width 512:** AdamW and Muon at twice the width, to check that the result does not vanish with size. 1 seed each.
 - **Arm E: Muon plus an L1 penalty on MLP activations** (coefficient 0.05, untuned), testing whether an energy cost adds sparsity. 1 seed.
 
@@ -39,7 +39,7 @@ Learning rates are the defaults, not tuned per arm, so the study makes no claim 
 **Approach innovation.**
 
 - **Separating the update rule from the decay.** Comparing Muon against AdamW alone cannot tell which of their differences matters. The decay-matched arms (D1, D2) and OrthoAdam each remove one candidate cause, so the comparisons together isolate the update rule's basis dependence.
-- **A metric that isolates the outliers from overall quality: the rotation benefit P.** A random orthogonal rotation Q can be inserted before each quantized linear layer without changing the model's function (u → uQ, W → WQ). Rotation spreads an outlier's energy over all channels. So the ratio of int4 damage without and with rotation measures how much of the damage the outlier channels cause:
+- **A metric that isolates the outliers from overall quality: the rotation benefit P.** A random orthogonal rotation Q can be inserted before each quantized linear layer without changing the model's function (u → uQ, W → WQ).[^quarot] Rotation spreads an outlier's energy over all channels. So the ratio of int4 damage without and with rotation measures how much of the damage the outlier channels cause:
 
   P = log( KL(p_fp32 ‖ p_int4) / KL(p_fp32 ‖ p_int4 after rotation) ).
 
@@ -194,12 +194,12 @@ On the author's writing: AdamW − Muon in P = **+0.60, p = 0.0004**, the same a
 
 **Conclusions.**
 
-1. **The update rule causes the outlier channels, not the weight decay** (Table 1). Muon given AdamW's decay (D1) stays outlier-free, and AdamW given Muon's decay (D2) keeps its outliers. OrthoAdam changes only the basis of Adam's normalizer, reaches AdamW's validation loss (1.101 vs 1.099), and has no outliers: its top-4 share is near the isotropic floor. So the cause is that Adam's per-coordinate step depends on the coordinate basis.
+1. **The update rule causes the outlier channels, not the weight decay** (Table 1). Muon given AdamW's decay (D1) stays outlier-free, and AdamW given Muon's decay (D2) keeps its outliers. OrthoAdam changes only the basis of Adam's normalizer, reaches AdamW's validation loss (1.101 vs 1.099), and has no outliers: its top-4 share is near the isotropic floor. So the cause is that Adam's per-coordinate step depends on the coordinate basis, as earlier work proposed.[^adam]
 2. **Removing the outliers removes most of the int4 damage that rotation would otherwise fix** (Table 2). The pre-registered difference in P is large and significant. For AdamW, unrotated int4 damage is 4 to 10 times Muon's, and rotation recovers about half of it. P tracks the outliers, not the optimizer family: OrthoAdam, an Adam variant, has P ≈ 0, and D2, AdamW with fast decay, has P = 0.68.
 3. **The gap holds at twice the width** (one seed per arm). AdamW's outliers grow (kurtosis 79), and so does its P (1.04).
 4. **Alignment and P dissociate** (Table 4). OrthoAdam's seeds align like AdamW's (0.77 vs 0.83), not like Muon's (0.51), yet its P is like Muon's. Cross-seed alignment follows the Adam update rule, and the quantization penalty follows the outlier channels.
 5. **Not everything is outliers.** D1 has no outliers and P ≈ 0, yet its unrotated int4 damage (0.10) is twice default Muon's. Something else sets its error, perhaps weight scale under slower decay. This was not measured.
-6. **Side result: the scalar gain made AdamW's outliers worse** (kurtosis 17.7–29.1 against 8.3–15.6), the opposite of what the single-scale norm in Outlier-Safe Pre-training would suggest.
+6. **Side result: the scalar gain made AdamW's outliers worse** (kurtosis 17.7–29.1 against 8.3–15.6), the opposite of what the single-scale norm in Outlier-Safe Pre-training would suggest.[^osp]
 
 **Experimental Thoroughness and Innovation.**
 
@@ -241,7 +241,7 @@ On the author's writing: AdamW − Muon in P = **+0.60, p = 0.0004**, the same a
 
 - Ashkboos et al. 2024. QuaRot. arXiv 2404.00456.
 - Bondarenko, Nagel & Blankevoort 2023. Quantizable Transformers. NeurIPS.
-- Chen et al. 2025. From Attention to Activation (OrthoAdam). ICLR.
+- Kaul et al. 2025. From Attention to Activation (OrthoAdam). ICLR.
 - Dettmers et al. 2022. LLM.int8(). arXiv 2208.07339.
 - Elhage, Lasenby & Olah 2023. Privileged Bases in the Transformer Residual Stream. transformer-circuits.pub.
 - Jordan et al. 2024. Muon: an optimizer for hidden layers (blog post).
@@ -255,3 +255,13 @@ On the author's writing: AdamW − Muon in P = **+0.60, p = 0.0004**, the same a
 **Group member contributions.** Solo project: all work by Max Wanger.
 
 **Did group members contribute roughly equally?** Not applicable: one member.
+
+---
+
+[^adam]: Adam's per-coordinate normalizer gives the residual stream a privileged basis, where outlier channels form: Elhage, Lasenby & Olah 2023, [Privileged Bases in the Transformer Residual Stream](https://transformer-circuits.pub/2023/privileged-basis/index.html); Kaul et al. 2025, [From Attention to Activation](https://arxiv.org/abs/2410.17174), which names Adam-style optimizers as the main source.
+[^outliers]: Outlier features and their cost to low-bit quantization: Dettmers et al. 2022, [LLM.int8()](https://arxiv.org/abs/2208.07339); Bondarenko, Nagel & Blankevoort 2023, [Quantizable Transformers](https://arxiv.org/abs/2306.12929); Sun et al. 2024, [Massive Activations in Large Language Models](https://arxiv.org/abs/2402.17762).
+[^quarot]: Ashkboos et al. 2024, [QuaRot](https://arxiv.org/abs/2404.00456): orthogonal rotations that leave the network's function unchanged and remove outliers before quantization.
+[^muon]: Jordan et al. 2024, [Muon: an optimizer for hidden layers](https://kellerjordan.github.io/posts/muon/); Liu et al. 2025, [Muon is Scalable for LLM Training](https://arxiv.org/abs/2502.16982).
+[^osp]: Park et al. 2025, [Outlier-Safe Pre-training](https://arxiv.org/abs/2506.19697).
+[^tau]: Wang & Aitchison 2024, [How to set AdamW's weight decay as you scale model and dataset size](https://arxiv.org/abs/2405.13698): AdamW's weights are an exponential average over a timescale of 1/(lr·wd) steps.
+[^orthoadam]: Kaul et al. 2025, [From Attention to Activation](https://arxiv.org/abs/2410.17174) (ICLR 2025).

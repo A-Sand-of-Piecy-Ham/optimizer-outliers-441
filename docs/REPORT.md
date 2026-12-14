@@ -1,6 +1,6 @@
 # CS 441 Final Project: Which training choice makes small language models hard to quantize?
 
-*Report text in the template's order. Paste each section into its box in the template PDF. Every number comes from `runs/twins/*.json`. `[TBD]` marks a result still running or a choice still to make.*
+*Report text in the template's order. Paste each section into its box in the template PDF. Every number comes from `runs/twins/*.json`. `[TBD]` marks what is filled in at submission.*
 
 | Group member | NetID |
 |---|---|
@@ -32,6 +32,8 @@ Solo project. **Change of topic:** the proposal was ambient audio classification
 - **Width 512:** AdamW and Muon at twice the width, to check that the result does not vanish with size. 1 seed each.
 - **Arm E: Muon plus an L1 penalty on MLP activations** (coefficient 0.05, untuned), testing whether an energy cost adds sparsity. 1 seed.
 
+**Training, shared by every arm.** Next-byte cross-entropy loss. Learning rate warms up linearly over the first 2% of steps (300), then follows a cosine decay to zero at step 15,000. Gradients are clipped to norm 1.0. AdamW uses betas (0.9, 0.95) and ε = 1e-8 everywhere; Muon uses PyTorch's defaults apart from lr and weight decay, with its original learning-rate scaling (`adjust_lr_fn="original"`). Batches are random 256-byte windows from the training stream, drawn from a generator seeded per run. Training runs in bfloat16 mixed precision on one 6 GB GPU.
+
 Learning rates are the defaults, not tuned per arm, so the study makes no claim that one optimizer reaches a lower loss.
 
 **Approach innovation.**
@@ -50,14 +52,23 @@ Learning rates are the defaults, not tuned per arm, so the study makes no claim 
 
 **Data design.**
 
-- **Training:** 40M bytes of English chat turns from WildChat-1M, used only for training, as the spec allows.
+- **Training:** 40M bytes from WildChat-1M, a public collection of real user conversations with ChatGPT. Collection (`load_bytes` in `run.py`): conversations whose `language` field is English, read in order from the first parquet shard; every turn's text (user and assistant) joined by newlines, conversations separated by a blank line, cut at 40M bytes. The assistant turns are model-generated, so this set is used only for training, as the spec allows; no test set comes from it or from any other ML dataset.
 - **Validation (model selection and the main analysis):** the last 3% of the training stream by position, never trained on. Each statistic uses 16 × 64 windows of 256 bytes at fixed positions (seed 123), the same windows for every model.
 - **Test sets (collected by us):**
-  - six public-domain novels from Project Gutenberg, chosen to span genres: *Pride and Prejudice* (1342), *Moby-Dick* (2701), *The Adventures of Sherlock Holmes* (1661), *Frankenstein* (84), *A Tale of Two Cities* (98) and *Dracula* (345). Gutenberg's license header and footer are stripped. 4.7M bytes.
+  - six public-domain novels from Project Gutenberg, chosen to span genres: *Pride and Prejudice* (1342), *Moby-Dick* (2701), *The Adventures of Sherlock Holmes* (1661), *Frankenstein* (84), *A Tale of Two Cities* (98) and *Dracula* (345). Downloaded as plain-text files from gutenberg.org; everything outside Gutenberg's `*** START OF` / `*** END OF` markers (license header and footer) is stripped (`gutenberg_body` in `quant_p.py`), and the six bodies are joined into one stream. 4.7M bytes.
   - the author's own writing: 79 documents, 0.7 MB. 59 are prose from high school and college (essays, application essays, stories, poems, scripts, notes, math write-ups). 20 are the author's own typed prompts from Claude Code sessions, one document per project, with tool output, pasted text and system text removed. Collected by `studies/twins/collect_own.py`. Two Claude Sonnet passes screened each prose text: 6 not written by the author alone (group worksheets and a group script, a template) and 1 naming third parties were left out, as were 2 near-duplicates. The same passes tagged each text from a fixed vocabulary, used in the exploratory analysis below. The texts are not released; this paragraph is their data card.
 
   Neither set was curated for machine learning. Both differ from the chat-style training text (long-form prose, hard line breaks), so they also test whether the result holds off the training distribution.
 - **Probe tasks for representational alignment (constructed by us):** two labels computed from the bytes themselves: the byte four positions back, and whether the position is inside brackets.
+
+**Organization.** Every evaluation uses fixed windows chosen by a fixed seed, so every model sees the same bytes. Raw data stays outside the repository (`data/` is git-ignored; WildChat is read from the local Hugging Face cache). Each script writes one JSON file per experiment to `runs/twins/` (the map is in the README), and the report and figures read only those files.
+
+| Set | Source | Size | Used for |
+|---|---|---|---|
+| Train | WildChat-1M, English | 40M bytes (first 97%) | training |
+| Validation | same stream, last 3% | 1.2M bytes | model statistics, P, the main test |
+| Test: books | 6 Gutenberg novels | 4.7M bytes | P and loss off-distribution |
+| Test: own writing | 79 documents by the author | 0.7 MB | P, loss, tag analysis |
 
 **Data innovation/effort.**
 
@@ -70,6 +81,8 @@ Learning rates are the defaults, not tuned per arm, so the study makes no claim 
 ## 4. Experiments & Analysis
 
 **Experiments.**
+
+**Headline.** Against the AdamW baseline, Muon removes the outlier channels (Table 1) and with them most of the int4 damage that rotation would fix: rotation benefit P falls from 0.44–1.10 to about 0, p = 0.0004 (Table 2). The same holds on both test sets we collected (Tables 3, 3b). The controls trace the cause to the update rule's dependence on the coordinate basis, not to weight decay.
 
 Metrics, per model:
 
@@ -110,7 +123,7 @@ The int4 quantizer is symmetric with levels ±7 and scale absmax/7, per token, p
 | Width 512, Muon (1) | 0.23 | 0.025 | 0.020 |
 
 *Table 3. Test set: six Gutenberg novels (same windows, quantizer and test as Table 2; from `runs/twins/quant_p_text_books.json`).*
-| Arm | Val loss, books | P | int4 KL, unrotated | int4 KL, rotated |
+| Arm | Loss, books | P | int4 KL, unrotated | int4 KL, rotated |
 |---|---|---|---|---|
 | AdamW / channel (4) | 1.750–1.811 | 0.42–0.71 | 0.19–0.24 | 0.12–0.13 |
 | AdamW / scalar (4) | 1.749–1.798 | 0.65–1.05 | 0.32–0.53 | 0.17–0.18 |
@@ -121,11 +134,11 @@ The int4 quantizer is symmetric with levels ±7 and scale absmax/7, per token, p
 | F: OrthoAdam (2) | 1.765, 1.759 | 0.04, −0.02 | 0.059, 0.099 | 0.057, 0.100 |
 | Width 512, AdamW / Muon (1 each) | 1.791 / 1.630 | 1.02 / 0.23 | 0.083 / 0.032 | 0.030 / 0.025 |
 
-On the books, the pre-registered test gives AdamW − Muon in P = **+0.60, p = 0.0004**, against +0.64 on the validation set. Validation loss: AdamW − Muon = +0.104, p = 0.0004. The gain effect on loss does not carry over (channel − scalar = −0.006, p = 0.59). Every model's loss rises from about 1.0–1.1 to 1.65–1.81 on book prose, yet each arm's P stays within its validation range. The outlier penalty is a property of the trained model, not of the text it is run on.
+On the books, the pre-registered test gives AdamW − Muon in P = **+0.60, p = 0.0004**, against +0.64 on the validation set. Loss on the books: AdamW − Muon = +0.104, p = 0.0004. The gain effect on loss does not carry over (channel − scalar = −0.006, p = 0.59). Every model's loss rises from about 1.0–1.1 to 1.65–1.81 on book prose, yet each arm's P stays within its validation range. The outlier penalty is a property of the trained model, not of the text it is run on.
 
 *Table 3b. Test set: the author's own writing (79 documents, see Data; from `runs/twins/quant_p_text_own.json`).*
 
-| Arm | Val loss, own | P | int4 KL, unrotated | int4 KL, rotated |
+| Arm | Loss, own | P | int4 KL, unrotated | int4 KL, rotated |
 |---|---|---|---|---|
 | AdamW / channel (4) | 1.732–1.747 | 0.41–0.72 | 0.19–0.26 | 0.12–0.13 |
 | AdamW / scalar (4) | 1.758–1.765 | 0.61–1.04 | 0.31–0.56 | 0.17–0.20 |
@@ -140,7 +153,19 @@ On the books, the pre-registered test gives AdamW − Muon in P = **+0.60, p = 0
 
 *Figure 2. P on the three evaluation texts. Each model keeps its P across texts; the arms without outliers (Muon / scalar, D1, OrthoAdam) sit at 0.*
 
-On the author's writing: AdamW − Muon in P = **+0.60, p = 0.0004**, the same as on the books. Loss: AdamW − Muon = +0.105, p = 0.0004; channel − scalar = −0.016, p = 0.0004 (on the books the gain difference was not significant, p = 0.59). On both test sets each arm's P stays within its validation range.
+On the author's writing: AdamW − Muon in P = **+0.60, p = 0.0004**, the same as on the books. Loss on the author's writing: AdamW − Muon = +0.105, p = 0.0004; channel − scalar = −0.016, p = 0.0004 (on the books the gain difference was not significant, p = 0.59). On both test sets each arm's P stays within its validation range.
+
+**Statistical test (pre-registered).** Over the 16 main models, the optimizer labels were permuted within each gain setting: 70 × 70 = 4,900 relabelings, two-sided.
+
+- **P:** AdamW − Muon = **+0.64, p = 0.0004.** This is the smallest p the test can give: no relabeling separated the groups as well as the real labels.
+- **Validation loss:** AdamW − Muon = +0.082, p = 0.0004. Channel − scalar gain = +0.004, p = 0.016.
+- The control arms have 1 to 2 seeds each and are read against the spread of the main arms, not tested.
+
+*Table 4. Cross-seed alignment: R² of a linear map from seed 0's block-3 representation to seed 1's (floor with the pairing broken: about 0).*
+
+| AdamW / ch | AdamW / sc | Muon / ch | Muon / sc | D1 | OrthoAdam |
+|---|---|---|---|---|---|
+| 0.83 | 0.85 | 0.51 | 0.54 | 0.57 | 0.77 |
 
 **Exploratory, not pre-registered: what the models encode about the author's writing, and whether int4 keeps it.** P says how much int4 damages the output; it does not say which information is lost. To ask that, each of the 79 documents was tagged from a fixed vocabulary of 23 tags (genre, form, tone, topic, period; a document carries several). For each model, 16 windows per document were run, block-3 activations averaged per document, and one direction per tag fitted jointly by ridge regression (X ≈ YB), so each tag's direction holds the co-occurring tags fixed. A held-out document is read back by generalized least squares against the residual covariance, giving a score for every tag at once. Scores come from 5 folds over documents; the floor is the 95th percentile of the same pipeline over 200 shuffles of the tag rows. The int4 score applies the full-precision readout to int4 activations. (`studies/twins/tag_dirs.py`, `runs/twins/tag_dirs.json`.)
 
@@ -166,18 +191,6 @@ On the author's writing: AdamW − Muon in P = **+0.60, p = 0.0004**, the same a
 - **int4 removes almost none of it.** The int4 drop in mean AUC is at most 0.014 for any model, and AdamW's drop is not larger than Muon's (+0.003, p = 0.19), even though AdamW's int4 KL is 4 to 10 times Muon's. The output damage that P measures is not a loss of the document-level information these tags read.
 - **Tag directions are not outlier channels.** The top-4 channels hold 0.056 of an AdamW tag direction's norm and 0.023 of a Muon one's (isotropic floor 0.016), while they hold 0.33–0.53 of AdamW's activation norm.
 - Caveats: one rating per document (two Claude Sonnet passes, each over half of the 59 prose texts, one reading only the first 1–2.5k characters; the 20 prompt documents tagged by rule), no second rating, so tag noise lowers every AUC by an unmeasured amount; tags with 6–8 positives are near the limit of what 5 folds can score, and AUCs below 0.5 there (humorous 0.35) are fold noise, not signal. The readback uses a pseudo-inverse, since the two period tags are complementary.
-
-**Statistical test (pre-registered).** Over the 16 main models, the optimizer labels were permuted within each gain setting: 70 × 70 = 4,900 relabelings, two-sided.
-
-- **P:** AdamW − Muon = **+0.64, p = 0.0004.** This is the smallest p the test can give: no relabeling separated the groups as well as the real labels.
-- **Validation loss:** AdamW − Muon = +0.082, p = 0.0004. Channel − scalar gain = +0.004, p = 0.016.
-- The control arms have 1 to 2 seeds each and are read against the spread of the main arms, not tested.
-
-*Table 4. Cross-seed alignment: R² of a linear map from seed 0's block-3 representation to seed 1's (floor with the pairing broken: about 0).*
-
-| AdamW / ch | AdamW / sc | Muon / ch | Muon / sc | D1 | OrthoAdam |
-|---|---|---|---|---|---|
-| 0.83 | 0.85 | 0.51 | 0.54 | 0.57 | 0.77 |
 
 **Conclusions.**
 
@@ -222,7 +235,7 @@ On the author's writing: AdamW − Muon in P = **+0.60, p = 0.0004**, the same a
 **Link to data.**
 
 - Training data: WildChat-1M (allenai/WildChat-1M on Hugging Face), used for training only.
-- Test data, collected by us: Project Gutenberg eBooks 1342, 2701, 1661, 84, 98 and 345 (gutenberg.org), and the author's own writing (not released; its data card is in Data).
+- Test data, collected by us: Project Gutenberg eBooks 1342, 2701, 1661, 84, 98 and 345 (gutenberg.org), and the author's own writing (private; data card: section 3 of this report, https://github.com/A-Sand-of-Piecy-Ham/optimizer-outliers-441/blob/main/docs/REPORT.md#3-data).
 
 **External citations or resources.**
 
@@ -240,3 +253,5 @@ On the author's writing: AdamW − Muon in P = **+0.60, p = 0.0004**, the same a
 - AI assistance: Claude Code was used for coding, running experiments and drafting text, as the course allows for the final project.
 
 **Group member contributions.** Solo project: all work by Max Wanger.
+
+**Did group members contribute roughly equally?** Not applicable: one member.
